@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shelly's Cool Home Page</title>
+<style>
+  html, body { margin: 0; padding: 0; }
+  body { font-family: Verdana, Arial, Helvetica, sans-serif; }
+
+  /* ---- password gate ---- */
+  #gate { position: fixed; inset: 0; z-index: 10001; display: flex;
+          align-items: center; justify-content: center;
+          background: linear-gradient(160deg, #fdf3f8 0%, #eef4fb 100%); }
+  #gate .card { width: min(92vw, 380px); text-align: center;
+          background: #fff; border: 1px solid #e6d9e4; border-radius: 12px;
+          padding: 34px 30px; box-shadow: 0 8px 30px rgba(120, 80, 110, .13); }
+  #gate h1 { margin: 0 0 4px; font-size: 20px; color: #c2185b; letter-spacing: .2px; }
+  #gate .sub { margin: 0 0 22px; font-size: 12px; color: #8a8090; }
+  #gate input { width: 100%; box-sizing: border-box; padding: 10px 12px; font-size: 15px;
+          border: 1px solid #d9cfd7; border-radius: 7px; font-family: inherit; }
+  #gate input:focus { outline: 2px solid #f3b7d1; border-color: #f3b7d1; }
+  #gate button { width: 100%; margin-top: 12px; padding: 10px; font-size: 14px;
+          font-family: inherit; color: #fff; background: #e0538a; border: 0;
+          border-radius: 7px; cursor: pointer; }
+  #gate button:hover { background: #c94077; }
+  #gate button[disabled] { background: #d9b6c6; cursor: default; }
+  #gate .msg { min-height: 18px; margin-top: 12px; font-size: 12px; color: #c0392b; }
+
+  /* ---- viewer chrome ---- */
+  #stage img { max-width: 100%; height: auto; cursor: zoom-in; }
+  #np { position: fixed; right: 12px; bottom: 12px; z-index: 9999;
+        font: 12px Verdana, Arial, sans-serif; background: rgba(255,255,255,.92);
+        color: #333; border: 1px solid #999; border-radius: 14px; padding: 5px 12px;
+        cursor: pointer; box-shadow: 0 1px 4px rgba(0,0,0,.25); user-select: none;
+        display: none; }
+  #np:hover { background: #fff; }
+  #lb { position: fixed; inset: 0; z-index: 10000; background: rgba(0,0,0,.88);
+        display: none; align-items: center; justify-content: center; cursor: zoom-out; }
+  #lb.on { display: flex; }
+  #lb img { max-width: 94vw; max-height: 94vh; box-shadow: 0 0 30px rgba(0,0,0,.6); }
+</style>
+</head>
+<body>
+
+<div id="gate">
+  <form class="card" id="gateForm">
+    <h1>Shelly's Cool Home Page</h1>
+    <p class="sub">2002 &middot; password required</p>
+    <input id="pw" type="password" autocomplete="current-password" placeholder="Password" autofocus>
+    <button id="go" type="submit">Open</button>
+    <div class="msg" id="msg"></div>
+  </form>
+</div>
+
+<div id="stage"></div>
+<div id="np"></div>
+<div id="lb"><img alt=""></div>
+
+<script>
+/* --------------------------------------------------------------------------
+   Shelly's 2002 site, kept private on a public host.
+   Every page, photo and song lives in enc/ as AES-256-GCM ciphertext. The key
+   is derived from the password with PBKDF2-SHA256 and never leaves the browser,
+   so without the password the repository is a pile of random bytes.
+   -------------------------------------------------------------------------- */
+(function () {
+  var ITERATIONS = 250000;
+  var key = null, manifest = null;
+  var urls = {};                       /* decrypted path -> blob URL cache   */
+  var stage = document.getElementById('stage');
+  var gate  = document.getElementById('gate');
+  var msg   = document.getElementById('msg');
+  var pill  = document.getElementById('np');
+  var lb    = document.getElementById('lb');
+  var audio = new Audio();
+  audio.id = 'bgm';
+  audio.loop = true;
+  audio.volume = 0.5;
+  document.body.appendChild(audio);   /* in the DOM so the tab shows it is playing */
+
+  var TITLES = {
+    'alwayslookonthebrightsideoflife-theme': 'Always Look on the Bright Side of Life',
+    'areyoulonesometonight-elvispresley': 'Are You Lonesome Tonight (Elvis Presley)',
+    'careless-wishper': 'Careless Whisper (George Michael)',
+    'chimai': 'Chimai',
+    'chiquitita': 'Chiquitita (ABBA)',
+    'crush-jenniferpaige': 'Crush (Jennifer Paige)',
+    'last-christmas': 'Last Christmas (Wham!)',
+    'lete_indien1': "L'ete Indien (Joe Dassin)",
+    'thankyou-dido-nightbirdexcltomyst': 'Thank You (Dido)'
+  };
+
+  /* ---------------- crypto ---------------- */
+  async function deriveKey(password, salt) {
+    var base = await crypto.subtle.importKey('raw', new TextEncoder().encode(password),
+                                             'PBKDF2', false, ['deriveKey']);
+    return crypto.subtle.deriveKey(
+      { name: 'PBKDF2', salt: salt, iterations: ITERATIONS, hash: 'SHA-256' },
+      base, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
+  }
+
+  async function decrypt(buf) {                    /* buf = iv(12) || ciphertext */
+    var iv = new Uint8Array(buf, 0, 12);
+    var body = new Uint8Array(buf, 12);
+    return crypto.subtle.decrypt({ name: 'AES-GCM', iv: iv }, key, body);
+  }
+
+  async function fetchBin(url) {
+    var r = await fetch(url, { cache: 'force-cache' });
+    if (!r.ok) throw new Error(url + ' -> ' + r.status);
+    return r.arrayBuffer();
+  }
+
+  /* ---------------- asset access ---------------- */
+  async function blobUrl(path) {
+    if (urls[path]) return urls[path];
+    var entry = manifest.files[path];
+    if (!entry) throw new Error('not in manifest: ' + path);
+    var plain = await decrypt(await fetchBin('enc/' + entry.id));
+    urls[path] = URL.createObjectURL(new Blob([plain], { type: entry.mime }));
+    return urls[path];
+  }
+
+  async function text(path) {
+    var entry = manifest.files[path];
+    var plain = await decrypt(await fetchBin('enc/' + entry.id));
+    return new TextDecoder('iso-8859-1').decode(plain);
+  }
+
+  function resolve(base, rel) {
+    return decodeURIComponent(new URL(rel, 'http://x/' + base).pathname.slice(1));
+  }
+
+  /* ---------------- music ---------------- */
+  function paintPill(on, name) {
+    pill.style.display = 'block';
+    pill.textContent = String.fromCharCode(on ? 0x266B : 0x25B6) + ' ' + name;
+    pill.title = on ? 'Click to stop the music' : 'Click to play ' + name;
+  }
+
+  async function setTrack(path) {
+    var base = path.split('/').pop().replace(/\.mp3$/i, '');
+    var name = TITLES[base] || base.replace(/[-_]/g, ' ');
+    if (audio.dataset.path !== path) {
+      audio.dataset.path = path;
+      audio.src = await blobUrl(path);
+      if (audio.dataset.on === '1') audio.play().catch(function () {});
+    }
+    paintPill(!audio.paused, name);
+    audio.onplay = function () { audio.dataset.on = '1'; paintPill(true, name); };
+    audio.onpause = function () { paintPill(false, name); };
+  }
+
+  pill.onclick = function () {
+    if (audio.paused) { audio.dataset.on = '1'; audio.play(); }
+    else { audio.dataset.on = '0'; audio.pause(); }
+  };
+
+  /* ---------------- lightbox ---------------- */
+  lb.onclick = function () { lb.className = ''; lb.firstElementChild.removeAttribute('src'); };
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape') lb.onclick();
+  });
+  stage.addEventListener('click', function (e) {
+    if (e.target.tagName === 'IMG' && e.target.src) {
+      lb.firstElementChild.src = e.target.src;
+      lb.className = 'on';
+    }
+  });
+
+  /* ---------------- page rendering ---------------- */
+  var extraStyle = document.createElement('style');
+  document.head.appendChild(extraStyle);
+
+  async function showPage(path) {
+    if (!manifest.files[path]) path = manifest.home;
+    var base = path.indexOf('/') < 0 ? '' : path.slice(0, path.lastIndexOf('/') + 1);
+    var doc = new DOMParser().parseFromString(await text(path), 'text/html');
+    var body = doc.body;
+
+    /* legacy <body bgcolor/text/link/background> presentation */
+    document.body.style.background = '';
+    document.body.style.backgroundColor = body.getAttribute('bgcolor') || '#fff';
+    stage.style.color = body.getAttribute('text') || '';
+    var linkColor = body.getAttribute('link');
+    extraStyle.textContent = linkColor ? '#stage a { color: ' + linkColor + '; }' : '';
+    var bg = body.getAttribute('background');
+    if (bg) {
+      blobUrl(resolve(base, bg)).then(function (u) {
+        document.body.style.backgroundImage = 'url("' + u + '")';
+      });
+    } else {
+      document.body.style.backgroundImage = '';
+    }
+
+    /* internal links become hash routes; photos get filled in after decrypting */
+    Array.prototype.forEach.call(body.querySelectorAll('a[href]'), function (a) {
+      var h = a.getAttribute('href');
+      if (/^(mailto:|https?:|#)/i.test(h)) return;
+      a.setAttribute('href', '#/' + resolve(base, h));
+    });
+    Array.prototype.forEach.call(body.querySelectorAll('img[src]'), function (im) {
+      im.setAttribute('data-path', resolve(base, im.getAttribute('src')));
+      im.removeAttribute('src');
+    });
+
+    stage.innerHTML = body.innerHTML;
+    document.title = doc.title || "Shelly's Cool Home Page";
+    window.scrollTo(0, 0);
+
+    Array.prototype.forEach.call(stage.querySelectorAll('img[data-path]'), function (im) {
+      blobUrl(im.getAttribute('data-path')).then(function (u) { im.src = u; });
+    });
+
+    var mm = doc.querySelector('meta[name="music"]');
+    if (mm) setTrack(resolve(base, mm.getAttribute('content')));
+  }
+
+  function route() {
+    var h = decodeURIComponent(location.hash.replace(/^#\/?/, ''));
+    showPage(h || manifest.home);
+  }
+  window.addEventListener('hashchange', route);
+
+  /* ---------------- unlock ---------------- */
+  document.getElementById('gateForm').onsubmit = async function (e) {
+    e.preventDefault();
+    var btn = document.getElementById('go');
+    var pw = document.getElementById('pw').value;
+    if (!pw) return;
+    btn.disabled = true;
+    msg.style.color = '#8a8090';
+    msg.textContent = 'Unlocking...';
+    try {
+      var head = new Uint8Array(await fetchBin('enc/manifest.bin'));
+      key = await deriveKey(pw, head.slice(0, 16));
+      var plain = await crypto.subtle.decrypt(
+        { name: 'AES-GCM', iv: head.slice(16, 28) }, key, head.slice(28));
+      manifest = JSON.parse(new TextDecoder().decode(plain));
+      try { sessionStorage.setItem('shelly-pw', pw); } catch (err) {}
+      audio.dataset.on = '1';                 /* the unlock click counts as the
+                                                 gesture browsers require */
+      gate.style.display = 'none';
+      route();
+    } catch (err) {
+      key = null;
+      msg.style.color = '#c0392b';
+      msg.textContent = 'That password does not open it.';
+      btn.disabled = false;
+      document.getElementById('pw').select();
+    }
+  };
+
+  /* a reload inside the same tab should not ask again */
+  try {
+    var saved = sessionStorage.getItem('shelly-pw');
+    if (saved) {
+      document.getElementById('pw').value = saved;
+      document.getElementById('gateForm').dispatchEvent(new Event('submit'));
+    }
+  } catch (err) {}
+})();
+</script>
+</body>
+</html>
